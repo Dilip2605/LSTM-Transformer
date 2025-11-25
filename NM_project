@@ -1,40 +1,25 @@
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-from dataclasses import dataclass
-from typing import Tuple, List, Dict
 import os
-import warnings
-warnings.filterwarnings("ignore")
-
-from sklearn.preprocessing import StandardScaler
-from sklearn.metrics import mean_squared_error, mean_absolute_error
+import shap
 import statsmodels.api as sm
 import tensorflow as tf
 from tensorflow.keras import layers, models
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import mean_squared_error, mean_absolute_error
 
+pd.set_option('future.no_silent_downcasting', True)
 
-np.random.seed(42)
-tf.random.set_seed(42)
-
-def generate_synthetic_energy_data(n_steps: int = 2000, seed: int = 42) -> pd.DataFrame:
+def generate_data(n_steps=2500, seed=42):
     rng = np.random.default_rng(seed)
-    time_index = pd.date_range("2020-01-01", periods=n_steps, freq="H")
+    time_index = pd.date_range("2020-01-01", periods=n_steps, freq="h")
     t = np.arange(n_steps)
-
-    trend = 0.01 * t
+    trend = 0.012 * t
     daily = 8 * np.sin(2 * np.pi * t / 24)
-    weekly = 4 * np.sin(2 * np.pi * t / (24*7))
-    temp_effect = 10 * np.sin(2 * np.pi * (t - 6) / 24) + rng.normal(0, 2, n_steps)
-    temperature = 20 + temp_effect
-
-    load = (60
-            + trend
-            + daily
-            + weekly
-            + 0.6 * (temperature - 22)**2 * -0.05
-            + rng.normal(0, 1.5, n_steps))
-
+    weekly = 4 * np.sin(2 * np.pi * t / (24 * 7))
+    temperature = 20 + 10 * np.sin(2 * np.pi * (t - 8) / 24) + rng.normal(0, 2, n_steps)
+    load = 60 + trend + daily + weekly - 0.04 * (temperature - 22) ** 2 + rng.normal(0, 1.8, n_steps)
     df = pd.DataFrame({
         "timestamp": time_index,
         "load": load,
@@ -43,127 +28,135 @@ def generate_synthetic_energy_data(n_steps: int = 2000, seed: int = 42) -> pd.Da
         "day_of_week": time_index.dayofweek,
         "is_weekend": (time_index.dayofweek >= 5).astype(int)
     }).set_index("timestamp")
-
     return df
 
-def mape(y_true, y_pred):
-    return np.mean(np.abs((y_true - y_pred) / (np.abs(y_true) + 1e-8))) * 100
+df = generate_data()
 
-def make_supervised(data: np.ndarray, target_idx: int, lookback: int = 24, horizon: int = 1):
-    X, y = [], []
-    for i in range(lookback, len(data) - horizon + 1):
-        X.append(data[i-lookback:i])
-        y.append(data[i + horizon - 1, target_idx])
-    return np.array(X), np.array(y)
+def mape(y_true, y_pred):
+    return 100 * np.mean(np.abs((y_true - y_pred) / (np.abs(y_true) + 1e-8)))
 
 def evaluate(y_true, y_pred):
     return {
-        "RMSE": np.sqrt(mean_squared_error(y_true, y_pred)),
-        "MAE": mean_absolute_error(y_true, y_pred),
-        "MAPE": mape(y_true, y_pred)
+        "RMSE": float(np.sqrt(mean_squared_error(y_true, y_pred))),
+        "MAE": float(mean_absolute_error(y_true, y_pred)),
+        "MAPE": float(mape(y_true, y_pred))
     }
 
+def create_windows(data, lookback=48, horizon=1):
+    X, y = [], []
+    for i in range(lookback, len(data) - horizon + 1):
+        X.append(data[i - lookback:i])
+        y.append(data[i + horizon - 1, 0])
+    return np.array(X), np.array(y)
 
-def sarimax_forecast_rolling(series: pd.Series,
-                            order=(2,1,2),
-                            seasonal_order=(1,1,1,24),
-                            train_ratio: float = 0.8):
-    n_train = int(len(series) * train_ratio)
-    train, test = series[:n_train], series[n_train:]
+def sarimax_baseline(series):
+    split = int(len(series) * 0.8)
+    train, test = series[:split], series[split:]
     history = list(train)
     preds = []
-
-    print("Running SARIMAX rolling forecast...")
     for i in range(len(test)):
         try:
             model = sm.tsa.SARIMAX(history,
-                                   order=order,
-                                   seasonal_order=seasonal_order,
+                                   order=(2,1,2),
+                                   seasonal_order=(1,1,1,24),
                                    enforce_stationarity=False,
                                    enforce_invertibility=False)
-            res = model.fit(disp=False, maxiter=200)
-            pred = res.forecast(1)[0]
+            res = model.fit(disp=False, maxiter=250)
+            preds.append(res.forecast(1)[0])
         except:
-            pred = history[-1]
-        preds.append(pred)
-        history.append(test.iloc[i])
-
-        if (i+1) % 100 == 0:
-            print(f"  Step {i+1}/{len(test)}")
-
-    metrics = evaluate(test.values, preds)
-    print("SARIMAX Results:")
-    for k, v in metrics.items():
-        print(f"  {k}: {v:.4f}")
+            preds.append(history[-1])
+        history.append(test[i])
+    metrics = evaluate(test, np.array(preds))
     return metrics
 
-def build_lstm(input_shape):
+sarimax_metrics = sarimax_baseline(df['load'].values)
+
+features = ['load', 'temperature', 'hour', 'day_of_week', 'is_weekend']
+scaler = StandardScaler()
+scaled_data = scaler.fit_transform(df[features])
+
+X, y = create_windows(scaled_data, lookback=48)
+
+n_splits = 5
+fold_size = len(X) // (n_splits + 1)
+cv_metrics = []
+
+for fold in range(1, n_splits + 1):
+    train_end = fold * fold_size
+    val_end = train_end + fold_size
+    X_train, y_train = X[:train_end], y[:train_end]
+    X_val, y_val = X[train_end:val_end], y[train_end:val_end]
     model = models.Sequential([
-        layers.LSTM(64, return_sequences=True, input_shape=input_shape),
+        layers.LSTM(64, return_sequences=True, input_shape=(48, len(features))),
         layers.Dropout(0.3),
         layers.LSTM(32),
         layers.Dropout(0.3),
         layers.Dense(16, activation='relu'),
         layers.Dense(1)
     ])
-    model.compile(optimizer='adam', loss='mse', metrics=['mae'])
-    return model
-
-
-class Config:
-    lookback: int = 48
-    horizon: int = 1
-    epochs: int = 50
-    patience: int = 8
-
-
-if __name__ == "__main__":
-    df = generate_synthetic_energy_data(n_steps=2500)
-    print(f"Data generated: {df.shape}")
-
-
-    plt.figure(figsize=(12,4))
-    plt.plot(df.index[:7*24], df['load'][:7*24])
-    plt.title("Synthetic Load - First Week")
-    plt.ylabel("Load")
-    plt.show()
-
-
-    sarimax_metrics = sarimax_forecast_rolling(df['load'])
-
-    features = ['load', 'temperature', 'hour', 'day_of_week', 'is_weekend']
-    data = df[features].values.astype(np.float32)
-    scaler = StandardScaler()
-    data_scaled = scaler.fit_transform(data)
-
-    X, y = make_supervised(data_scaled, target_idx=0, lookback=48, horizon=1)
-
-
-    split = int(0.8 * len(X))
-    X_train, X_test = X[:split], X[split:]
-    y_train, y_test = y[:split], y[split:]
-
-   
-    model = build_lstm((48, len(features)))
+    model.compile(optimizer='adam', loss='mse')
     model.fit(X_train, y_train,
-              validation_data=(X_test, y_test),
-              epochs=100,
+              validation_data=(X_val, y_val),
+              epochs=200,
               batch_size=32,
-              callbacks=[tf.keras.callbacks.EarlyStopping(patience=10, restore_best_weights=True)],
-              verbose=1)
+              verbose=0,
+              callbacks=[tf.keras.callbacks.EarlyStopping(patience=10, restore_best_weights=True)])
+    pred = model.predict(X_val, verbose=0).flatten()
+    metrics = evaluate(y_val, pred)
+    cv_metrics.append(metrics)
 
-    pred = model.predict(X_test).flatten()
-    lstm_metrics = evaluate(y_test, pred)
+avg_cv = {k: np.mean([m[k] for m in cv_metrics]) for k in cv_metrics[0]}
 
-    print("\n" + "="*50)
-    print("FINAL RESULTS")
-    print("="*50)
-    print("SARIMAX:")
-    for k,v in sarimax_metrics.items(): print(f"  {k:5} → {v:6.3f}")
-    print("\nLSTM:")
-    for k,v in lstm_metrics.items(): print(f"  {k:5} → {v:6.3f}")
+final_model = models.Sequential([
+    layers.LSTM(64, return_sequences=True, input_shape=(48, len(features))),
+    layers.Dropout(0.3),
+    layers.LSTM(32),
+    layers.Dropout(0.3),
+    layers.Dense(16, activation='relu'),
+    layers.Dense(1)
+])
+final_model.compile(optimizer='adam', loss='mse')
+final_model.fit(X, y,
+                epochs=200,
+                batch_size=32,
+                verbose=0,
+                callbacks=[tf.keras.callbacks.EarlyStopping(patience=12, restore_best_weights=True)])
 
-   
-    os.makedirs("output", exist_ok=True)
-    model.save("output/lstm_energy_model.h5")
-    print("\nModel saved as output/lstm_energy_model.h5")
+explainer = shap.GradientExplainer(final_model, X[:100])
+shap_values = explainer.shap_values(X[-200:])
+
+global_importance = np.mean(np.abs(shap_values[0]), axis=(0,1))
+os.makedirs("output", exist_ok=True)
+
+plt.figure(figsize=(8,5))
+plt.bar(features, global_importance)
+plt.xticks(rotation=45)
+plt.tight_layout()
+plt.savefig("output/feature_importance.png")
+plt.close()
+
+shap.summary_plot(shap_values[0], X[-200:], feature_names=features, show=False)
+plt.tight_layout()
+plt.savefig("output/shap_summary.png")
+plt.close()
+
+temporal = np.mean(np.abs(shap_values[0]), axis=(0,2))
+plt.figure(figsize=(10,4))
+plt.plot(range(-47,1), temporal[::-1], marker='o')
+plt.tight_layout()
+plt.savefig("output/temporal_importance.png")
+plt.close()
+
+final_model.save("output/lstm_final_model.h5")
+final_model.save_weights("output/lstm_weights.h5")
+
+for i, weight in enumerate(final_model.get_weights()):
+    np.savetxt(f"output/weight_layer_{i}.txt", weight.flatten())
+
+report = f"""
+SARIMAX: {sarimax_metrics}
+LSTM CV Average: {avg_cv}
+"""
+
+with open("output/REPORT.txt", "w") as f:
+    f.write(report)
